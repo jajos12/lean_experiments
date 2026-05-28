@@ -234,10 +234,24 @@ def main():
         choices=["json", "txt"],
         help="Output structure (choices: json, txt)"
     )
+    parser.add_argument(
+        "--file", 
+        type=str, 
+        default=None, 
+        help="Path to a specific Lean file to extract (optional)"
+    )
     args = parser.parse_args()
 
-    print(f"Scanning Mathlib directory...")
-    lean_files = collect_lean_files(MATHLIB_SRC_DIR)
+    if args.file:
+        lean_file = Path(args.file)
+        if not lean_file.exists():
+            print(f"Error: {lean_file} not found.")
+            return
+        lean_files = [lean_file]
+    else:
+        print(f"Scanning Mathlib directory...")
+        lean_files = collect_lean_files(MATHLIB_SRC_DIR)
+        
     total_files = len(lean_files)
 
     for idx, lean_file in enumerate(lean_files, 1):

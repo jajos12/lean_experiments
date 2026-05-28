@@ -138,26 +138,26 @@ partial def serializeExprAST (e : Expr) : MetaM String := do
       return "{{" ++ baseFields "app" ++ ", \\"fn\\": " ++ subFn ++ ", \\"arg\\": " ++ subArg ++ "}}"
   | Expr.lam name binderType body bi => do
       let subBinder ← serializeExprAST binderType
-      -- Safely enter the lambda binder by instantiating the loose bvar into a temporary local fvar
-      let subBody ← Meta.withLocalDecl name bi binderType fun fvar => do
+      let (createdFvarId, subBody) ← Meta.withLocalDecl name bi binderType fun fvar => do
         let instantiatedBody := body.instantiate1 fvar
-        serializeExprAST instantiatedBody
-      return "{{" ++ baseFields "lam" ++ ", \\"var_name\\": \\"" ++ name.toString ++ "\\", \\"binder_type\\": " ++ subBinder ++ ", \\"body\\": " ++ subBody ++ "}}"
+        let b ← serializeExprAST instantiatedBody
+        return (fvar.fvarId!.name.toString, b)
+      return "{{" ++ baseFields "lam" ++ ", \\"var_name\\": \\"" ++ name.toString ++ "\\", \\"created_fvar\\": \\"" ++ createdFvarId ++ "\\", \\"binder_type\\": " ++ subBinder ++ ", \\"body\\": " ++ subBody ++ "}}"
   | Expr.forallE name binderType body bi => do
       let subBinder ← serializeExprAST binderType
-      -- Safely enter the forall binder by instantiating the loose bvar into a temporary local fvar
-      let subBody ← Meta.withLocalDecl name bi binderType fun fvar => do
+      let (createdFvarId, subBody) ← Meta.withLocalDecl name bi binderType fun fvar => do
         let instantiatedBody := body.instantiate1 fvar
-        serializeExprAST instantiatedBody
-      return "{{" ++ baseFields "forall" ++ ", \\"var_name\\": \\"" ++ name.toString ++ "\\", \\"binder_type\\": " ++ subBinder ++ ", \\"body\\": " ++ subBody ++ "}}"
+        let b ← serializeExprAST instantiatedBody
+        return (fvar.fvarId!.name.toString, b)
+      return "{{" ++ baseFields "forall" ++ ", \\"var_name\\": \\"" ++ name.toString ++ "\\", \\"created_fvar\\": \\"" ++ createdFvarId ++ "\\", \\"binder_type\\": " ++ subBinder ++ ", \\"body\\": " ++ subBody ++ "}}"
   | Expr.letE name type value body _ => do
       let subType ← serializeExprAST type
       let subVal ← serializeExprAST value
-      -- For let binders, instantiate with the assigned value or a local declaration
-      let subBody ← Meta.withLocalDecl name BinderInfo.default type fun fvar => do
+      let (createdFvarId, subBody) ← Meta.withLocalDecl name BinderInfo.default type fun fvar => do
         let instantiatedBody := body.instantiate1 fvar
-        serializeExprAST instantiatedBody
-      return "{{" ++ baseFields "let" ++ ", \\"var_name\\": \\"" ++ name.toString ++ "\\", \\"type_ast\\": " ++ subType ++ ", \\"value\\": " ++ subVal ++ ", \\"body\\": " ++ subBody ++ "}}"
+        let b ← serializeExprAST instantiatedBody
+        return (fvar.fvarId!.name.toString, b)
+      return "{{" ++ baseFields "let" ++ ", \\"var_name\\": \\"" ++ name.toString ++ "\\", \\"created_fvar\\": \\"" ++ createdFvarId ++ "\\", \\"type_ast\\": " ++ subType ++ ", \\"value\\": " ++ subVal ++ ", \\"body\\": " ++ subBody ++ "}}"
   | Expr.lit l =>
       let litStr := match l with | Literal.natVal n => s!"{{n}}" | Literal.strVal s => s
       return "{{" ++ baseFields "lit" ++ ", \\"value\\": \\"" ++ escapeJsonString litStr ++ "\\"}}"
@@ -191,9 +191,11 @@ def runPreprocessingForModule (thmNames : List Name) (outputPath : String) : Met
         let kindRaw := getKind rawProof
         let kindPreprocessed := getKind preprocessedProof
         
+        let ppType ← PrettyPrinter.ppExpr info.type
         let ppRaw ← PrettyPrinter.ppExpr rawProof
         let ppPreprocessed ← PrettyPrinter.ppExpr preprocessedProof
         
+        let escapedType := escapeJsonString ppType.pretty
         let escapedRaw := escapeJsonString ppRaw.pretty
         let escapedPreprocessed := escapeJsonString ppPreprocessed.pretty
         
@@ -202,6 +204,7 @@ def runPreprocessingForModule (thmNames : List Name) (outputPath : String) : Met
         let proofExprAst ← serializeExprAST preprocessedProof
         
         let jsonItem := "{{\\"name\\": \\"" ++ name.toString ++ "\\", " ++
+          "\\"statement\\": \\"" ++ escapedType ++ "\\", " ++
           "\\"is_changed\\": " ++ isChangedStr ++ ", " ++
           "\\"kind_raw\\": \\"" ++ kindRaw ++ "\\", " ++
           "\\"kind_preprocessed\\": \\"" ++ kindPreprocessed ++ "\\", " ++

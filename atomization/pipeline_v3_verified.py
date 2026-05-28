@@ -81,6 +81,44 @@ class VerifiedAtomizerPipeline:
                 sorted_queue.append(current_goal)
         return sorted_queue
 
+    def sanitize_lean_name(self, name: str, is_const: bool = False) -> str:
+        """Wraps complex hygienic names in guillemets to enforce valid Lean surface syntax."""
+        if not name: return "?_"
+        name = str(name)
+        if not is_const:
+            if "." in name or "@" in name or " " in name or name.startswith("_"):
+                return f"«{name}»"
+            return name
+        parts = name.split(".")
+        sanitized_parts = []
+        for p in parts:
+            if not p: continue
+            if p == "_":
+                sanitized_parts.append("_")
+            elif "@" in p or " " in p or p.startswith("_"):
+                sanitized_parts.append(f"«{p}»")
+            else:
+                sanitized_parts.append(p)
+        return ".".join(sanitized_parts)
+
+    def reconstruct_surface(self, node: dict, fvar_map: dict) -> str:
+        if not isinstance(node, dict): return "?_"
+        kind = node.get("kind")
+        if kind == "fvar":
+            i = node.get("id", "")
+            return self.sanitize_lean_name(node.get("user_name", fvar_map.get(i, i)), is_const=False)
+        if kind == "const":
+            return self.sanitize_lean_name(node.get("name", ""), is_const=True)
+        if kind == "app":
+            h, args = self.unroll_application(node)
+            h_str = self.reconstruct_surface(h, fvar_map)
+            arg_strs = [self.reconstruct_surface(a, fvar_map) for a in args]
+            clean_args = []
+            for a in arg_strs:
+                clean_args.append(a if a else "?_")
+            return f"({h_str} {' '.join(clean_args)})"
+        return "?_"
+
     def decompile_proof(self, initial_goal: str, root_node: dict) -> tuple:
         """
         Processes an expression tree, synthesizing both the training-facing
@@ -88,6 +126,7 @@ class VerifiedAtomizerPipeline:
         """
         nazrin_trace = []
         lean_tactics = []
+        fvar_map = {}
         # Queue of tuples: (goal_type_string, expr_node)
         goal_queue = [(initial_goal, root_node)]
 
@@ -100,87 +139,170 @@ class VerifiedAtomizerPipeline:
             
             if kind == "lam":
                 var_name = current_node.get("var_name", "x")
+                created_fvar = current_node.get("created_fvar")
+                if created_fvar:
+                    fvar_map[created_fvar] = var_name
+                
+                safe_name = self.sanitize_lean_name(var_name, is_const=False)
                 body = current_node.get("body", {})
                 nazrin_trace.append({
                     "atomic_tactic": "intro",
                     "argument": var_name,
                     "goal_before": current_goal
                 })
-                lean_tactics.append(f"intro {var_name}")
+                lean_tactics.append(f"intro {safe_name}")
                 goal_queue.insert(0, (body.get("type"), body))
 
             elif kind == "forall":
                 var_name = current_node.get("var_name", "x")
+                created_fvar = current_node.get("created_fvar")
+                if created_fvar:
+                    fvar_map[created_fvar] = var_name
+                
+                safe_name = self.sanitize_lean_name(var_name, is_const=False)
                 body = current_node.get("body", {})
                 nazrin_trace.append({
                     "atomic_tactic": "pi",
                     "argument": var_name,
                     "goal_before": current_goal
                 })
-                # In Lean tactics, 'pi' isn't standard, we use 'intro' or similar 
-                # but for 'pi' specifically we might need a custom mapping or just 'intro'
-                lean_tactics.append(f"intro {var_name}") 
+                lean_tactics.append(f"intro {safe_name}") 
                 goal_queue.insert(0, (body.get("type"), body))
 
             elif kind in ["const", "fvar"]:
-                name = current_node.get("name") if kind == "const" else current_node.get("id")
+                if kind == "const":
+                    name = current_node.get("name")
+                    surface_name = name
+                    safe_name = self.sanitize_lean_name(surface_name, is_const=True)
+                else:
+                    name = current_node.get("id")
+                    surface_name = current_node.get("user_name", fvar_map.get(name, name))
+                    safe_name = self.sanitize_lean_name(surface_name, is_const=False)
+                
                 if name == "Eq.refl":
                     nazrin_trace.append({"atomic_tactic": "rfl", "argument": None, "goal_before": current_goal})
                     lean_tactics.append("rfl")
                 else:
                     nazrin_trace.append({"atomic_tactic": "exact", "argument": name, "goal_before": current_goal})
-                    lean_tactics.append(f"exact {name}")
+                    lean_tactics.append(f"exact {safe_name}")
 
             elif kind == "app":
                 head, arguments = self.unroll_application(current_node)
                 head_kind = head.get("kind")
                 head_name = head.get("name") if head_kind == "const" else head.get("id")
+                surface_head = current_node.get("user_name", fvar_map.get(head_name, head_name)) if head_kind == "fvar" else head_name
+                safe_head = self.sanitize_lean_name(surface_head, is_const=(head_kind == "const")) if surface_head else "?_"
 
-                # Section 4.1 Check: Inductive Eliminators (.rec, .casesOn, .recOn)
-                if head_kind == "const" and any(str(head_name).endswith(sfx) for sfx in [".casesOn", ".rec", ".recOn"]):
-                    # Identify the target hypothesis variable being unpacked (usually first arg)
-                    target_var = arguments[0].get("id", "h") if arguments and arguments[0].get("kind") == "fvar" else "h"
-                    nazrin_trace.append({"atomic_tactic": "cases", "argument": head_name, "goal_before": current_goal})
-                    lean_tactics.append(f"cases {target_var}")
-                    
-                # Section 4.1 Check: Special operations
-                elif head_kind == "const" and head_name == "Eq.mp":
-                    nazrin_trace.append({"atomic_tactic": "motivatedApply", "argument": head_name, "goal_before": current_goal})
-                    # Eq.mp is like apply Eq.mp or just handling transport
-                    lean_tactics.append(f"apply Eq.mp")
-                elif head_kind == "const" and head_name == "Eq.mpr":
-                    nazrin_trace.append({"atomic_tactic": "motivatedApply", "argument": head_name, "goal_before": current_goal})
-                    lean_tactics.append(f"apply Eq.mpr")
-                elif head_kind == "const" and head_name in self.equivalence_ops:
-                    op = self.equivalence_ops[head_name]
-                    nazrin_trace.append({"atomic_tactic": op, "argument": head_name, "goal_before": current_goal})
-                    lean_tactics.append(op if op != "rfl" else "rfl")
-                else:
-                    # Standard functional application
-                    nazrin_trace.append({"atomic_tactic": "apply", "argument": head_name, "goal_before": current_goal})
-                    lean_tactics.append(f"apply {head_name if head_name else '(_)'}")
-                    
-                    if len(arguments) > 1:
-                        for idx, _ in enumerate(arguments[1:]):
-                            nazrin_trace.append({
-                                "atomic_tactic": "tailArg",
-                                "argument": f"arg_{idx}",
-                                "goal_before": current_goal
-                            })
+                # 1. Reflexivity
+                if head_kind == "const" and head_name in ["Eq.refl", "Iff.rfl", "rfl"]:
+                    nazrin_trace.append({"atomic_tactic": "rfl", "argument": None, "goal_before": current_goal})
+                    lean_tactics.append("rfl")
+                    continue # Prune all arguments
 
-                # Compute dependency sorting on arguments to update execution order
+                # 2. Contradiction
+                if head_kind == "const" and head_name in ["False.elim", "absurd"]:
+                    nazrin_trace.append({"atomic_tactic": "contradiction", "argument": None, "goal_before": current_goal})
+                    lean_tactics.append("contradiction")
+                    continue # Prune all arguments
+
+                # 3. Decide
+                if head_kind == "const" and head_name in ["of_decide_eq_true", "Decidable.decide", "decide"]:
+                    nazrin_trace.append({"atomic_tactic": "decide", "argument": None, "goal_before": current_goal})
+                    lean_tactics.append("decide")
+                    continue # Prune all arguments
+
+                # 4. Induction / Cases
+                is_induction_helper = any(str(head_name).endswith(sfx) for sfx in [".casesOn", ".rec", ".recOn"])
+                is_eq_recursor = any(str(head_name).startswith(pfx) for pfx in ["Eq.", "HEq.", "Iff."])
+                
+                if head_kind == "const" and is_induction_helper and not is_eq_recursor:
+                    is_rec = "rec" in str(head_name)
+                    tactic_name = "induction" if is_rec else "cases"
+                    
+                    # Find the first argument that evaluates to an fvar or reconstruct complex term
+                    target_safe = "?_"
+                    for arg in arguments:
+                        if arg.get("kind") == "fvar":
+                            arg_id = arg.get("id", "")
+                            target_var = arg.get("user_name", fvar_map.get(arg_id, arg_id))
+                            target_safe = self.sanitize_lean_name(target_var, is_const=False)
+                            break
+                        elif arg.get("kind") == "app":
+                            target_safe = self.reconstruct_surface(arg, fvar_map)
+                            break
+
+                    nazrin_trace.append({"atomic_tactic": tactic_name, "argument": head_name, "goal_before": current_goal})
+                    lean_tactics.append(f"{tactic_name} {target_safe}")
+                    
+                    # For cases/induction we push the branches which we assume are the last arguments
+                    # This is a heuristic to skip motive and types
+                    new_subgoals = []
+                    for arg in reversed(arguments):
+                        if arg.get("kind") in ["lam", "forall", "fvar", "app"]:
+                            type_str = arg.get("type", "")
+                            # Standard pruning: bypass anything starting with 'Type', 'Sort', or exactly 'Prop'
+                            if type_str.startswith("Type") or type_str.startswith("Sort") or type_str == "Prop":
+                                continue
+                                
+                            # Safe 'inst' check for typeclass params
+                            if arg.get("kind") == "fvar":
+                                v_name = arg.get("user_name", arg.get("id", ""))
+                                if "inst" in v_name:
+                                    continue
+                            
+                            new_subgoals.append((type_str, arg))
+                                
+                    transposed = self.sort_goals_by_dependency(new_subgoals)
+                    goal_queue = transposed + goal_queue
+                    continue
+
+                # 5. Lambda-headed application (beta-redex): inline through the lambda
+                if head_kind == "lam":
+                    # This is (λ vars => inner_body) arg0 arg1 ... argN
+                    # We beta-reduce by walking through the lambda vars and pushing
+                    # the inner body onto the queue. The outer args are the substitution
+                    # values which we don't need in tactic mode.
+                    inner = head
+                    while isinstance(inner, dict) and inner.get("kind") == "lam":
+                        inner = inner.get("body", {})
+                    # Push the inner body for processing
+                    goal_queue.insert(0, (current_goal, inner))
+                    continue
+
                 new_subgoals = []
                 for arg in arguments:
-                    # Only treat as a subgoal if it's not a simple leaf that we would 'exact' immediately
-                    # In atomic tactics, every argument is a step.
-                    new_subgoals.append((arg.get("type"), arg))
-                        
+                    type_str = arg.get("type", "")
+                    if type_str.startswith("Type") or type_str.startswith("Sort") or type_str == "Prop":
+                        continue
+                    if arg.get("kind") == "const" or arg.get("kind") == "fvar":
+                        n = arg.get("name", arg.get("user_name", arg.get("id", "")))
+                        if "inst" in n:
+                            continue
+                    new_subgoals.append((type_str, arg))
+
+                # Safety net: if we pruned everything but there were strictly explicit proof args, keep the last one
+                if not new_subgoals and arguments and "of_equiv" in head_name:
+                    last = arguments[-1]
+                    new_subgoals.append((last.get("type", ""), last))
+
+                # 6. Fallback: exact if no subgoals, apply for Eqs, motivatedApply for others
+                if not new_subgoals and ("Eq.rec" not in head_name and "Eq.ndrec" not in head_name):
+                    nazrin_trace.append({"atomic_tactic": "exact", "argument": head_name, "goal_before": current_goal})
+                    lean_tactics.append(f"exact {safe_head}")
+                elif "Eq.rec" in head_name or "Eq.ndrec" in head_name:
+                    nazrin_trace.append({"atomic_tactic": "apply", "argument": head_name, "goal_before": current_goal})
+                    lean_tactics.append(f"apply {safe_head}")
+                else:
+                    nazrin_trace.append({"atomic_tactic": "motivatedApply", "argument": head_name, "goal_before": current_goal})
+                    lean_tactics.append(f"motivatedApply {safe_head}")
+
+
                 transposed = self.sort_goals_by_dependency(new_subgoals)
                 goal_queue = transposed + goal_queue
                 
             elif kind in ["sort", "lit"]:
-                nazrin_trace.append({"atomic_tactic": "inhabit", "argument": None, "goal_before": current_goal})
-                lean_tactics.append("inferInstance")
+                # skip sorts and lits as atomic subgoals if they leaked
+                continue
             else:
                 continue
 
@@ -196,16 +318,19 @@ class VerifiedAtomizerPipeline:
             
         tactic_block = "\n  ".join(tactics)
         
-        # Determine import module name
+        # Determine import module name correctly with prefix
         import_mod = module.replace("\\", ".").replace("/", ".").replace(".json", "")
         if "Mathlib_Preprocessed" in import_mod:
             import_mod = import_mod.split("Mathlib_Preprocessed.")[-1]
-            if not import_mod.startswith("Mathlib"):
-                import_mod = "Mathlib." + import_mod
+        
+        # Enforce exact Mathlib. prefix logic so standard search tracks match
+        if not import_mod.startswith("Mathlib.") and not import_mod.startswith("Init."):
+            import_mod = "Mathlib." + import_mod
 
         lean_code = f"""import {import_mod}
+import NazrinTactics
 
-open Lean Meta
+open Lean Meta NazrinTactics
 
 -- Automated Nazrin Trajectory Verification Block
 theorem verify_{theorem_name.replace('.', '_')} : {theorem_type} := by
@@ -267,8 +392,7 @@ def main():
     print(f"Processing and verifying {len(data)} individual mathematical theorems...")
     for idx, item in enumerate(data):
         name = item.get("name", f"unknown_thm_{idx}")
-        thm_type_node = item.get("theorem_type_ast", {})
-        thm_type_str = thm_type_node.get("type", "")
+        thm_type_str = item.get("statement", "Prop")
         proof_ast = item.get("proof_expr_ast")
 
         if not proof_ast or not thm_type_str:
@@ -298,7 +422,7 @@ def main():
         tactic_block = "\n  ".join(lean_tactics) if lean_tactics else "skip"
         lean_file_blocks.append(
             f"-- Status: {'VERIFIED' if is_verified else 'REJECTED'}\n"
-            f"-- Diagnostics: {diagnostic}\n"
+            f"/- Diagnostics:\n{diagnostic}\n-/\n"
             f"theorem verify_{name.replace('.', '_')} : {thm_type_str} := by\n  {tactic_block}\n"
         )
 
@@ -314,10 +438,11 @@ def main():
         json.dump(output_records, out_f, indent=2)
 
     output_lean_path = output_json_path.with_suffix(".lean")
+    
     import_mod = str(relative_module_path).replace("\\", ".").replace("/", ".").replace(".json", "")
     if "Mathlib_Preprocessed" in import_mod:
         import_mod = import_mod.split("Mathlib_Preprocessed.")[-1]
-    if not import_mod.startswith("Mathlib"):
+    if import_mod.startswith("Algebra.") or import_mod.startswith("Data.") or import_mod.startswith("Geometry.") or import_mod.startswith("RingTheory.") or import_mod.startswith("Topology."):
         import_mod = "Mathlib." + import_mod
 
     consolidated_lean = f"import {import_mod}\n\nopen Lean Meta\n\n" + "\n".join(lean_file_blocks)
